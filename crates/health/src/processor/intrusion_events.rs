@@ -17,6 +17,9 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
 
 use super::{CollectorEvent, EventContext, EventProcessor};
 use crate::sink::{
@@ -26,6 +29,11 @@ use crate::sink::{
 
 const HOST_BMC_TARGET: &str = "HostBMC";
 const INTRUSION_ALERT_MESSAGE: &str = "Physical Chassis Intrusion Alert";
+
+/// Intrusion assertions with a timestamp older than this do not raise an alert.
+/// Clear events apply at any age. An assertion whose age cannot be determined is
+/// treated as current.
+const MAX_ALERT_EVENT_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum IntrusionEventState {
@@ -52,6 +60,14 @@ impl BmcIntrusionEventProcessor {
         Self::attr(&record.attributes, "message_args")
             .and_then(|args| serde_json::from_str::<Vec<String>>(args).ok())
             .unwrap_or_default()
+    }
+
+    /// Age of the log entry at `now`, or `None` when the entry has no parseable timestamp or is
+    /// dated in the future.
+    fn event_age(record: &LogRecord, now: DateTime<Utc>) -> Option<Duration> {
+        let timestamp = Self::attr(&record.attributes, "event_timestamp")?;
+        let event_time = DateTime::parse_from_rfc3339(timestamp).ok()?;
+        now.signed_duration_since(event_time).to_std().ok()
     }
 
     fn intrusion_event_state(record: &LogRecord) -> Option<IntrusionEventState> {
@@ -108,11 +124,7 @@ impl EventProcessor for BmcIntrusionEventProcessor {
         "bmc_intrusion_event_processor"
     }
 
-    fn process_event(
-        &self,
-        _context: &EventContext,
-        event: &CollectorEvent,
-    ) -> Vec<CollectorEvent> {
+    fn process_event(&self, context: &EventContext, event: &CollectorEvent) -> Vec<CollectorEvent> {
         let CollectorEvent::Log(record) = event else {
             return Vec::new();
         };
@@ -120,6 +132,20 @@ impl EventProcessor for BmcIntrusionEventProcessor {
         let Some(state) = Self::intrusion_event_state(record) else {
             return Vec::new();
         };
+
+        if state == IntrusionEventState::Alert
+            && Self::event_age(record, Utc::now()).is_some_and(|age| age > MAX_ALERT_EVENT_AGE)
+        {
+            tracing::info!(
+                bmc_ip_address = %context.addr.ip,
+                machine_id = context.machine_id().map(tracing::field::display),
+                entry_id = Self::attr(&record.attributes, "entry_id"),
+                event_timestamp = Self::attr(&record.attributes, "event_timestamp"),
+                max_event_age_seconds = MAX_ALERT_EVENT_AGE.as_secs(),
+                "Ignoring stale BMC intrusion event"
+            );
+            return Vec::new();
+        }
 
         let (successes, alerts) = match state {
             IntrusionEventState::Alert => (
@@ -340,6 +366,114 @@ mod tests {
                     message: None,
                     classifications: vec![],
                 },
+            }
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum EventTime {
+        Missing,
+        Unparseable,
+        HoursAgo(i64),
+        HoursAhead(i64),
+    }
+
+    #[derive(Clone, Copy)]
+    struct TimedLogCase {
+        body: &'static str,
+        severity: LogSeverity,
+        time: EventTime,
+    }
+
+    const STALE_ASSERTION: &str = "Chassis intrusion detected at 2026-10-11 23:09:31";
+
+    /// `(alert count, success count)` of the emitted report, or `None` when nothing is emitted.
+    fn emitted_counts(case: TimedLogCase) -> Option<(usize, usize)> {
+        let timestamp = match case.time {
+            EventTime::Missing => None,
+            EventTime::Unparseable => Some("not a timestamp".to_string()),
+            EventTime::HoursAgo(hours) => {
+                Some((Utc::now() - chrono::Duration::hours(hours)).to_rfc3339())
+            }
+            EventTime::HoursAhead(hours) => {
+                Some((Utc::now() + chrono::Duration::hours(hours)).to_rfc3339())
+            }
+        };
+
+        let event = CollectorEvent::Log(Box::new(LogRecord {
+            body: case.body.to_string(),
+            severity: case.severity,
+            attributes: timestamp
+                .map(|timestamp| (Cow::Borrowed("event_timestamp"), timestamp))
+                .into_iter()
+                .collect(),
+            diagnostic_record: None,
+        }));
+
+        let emitted = BmcIntrusionEventProcessor::new().process_event(&context(), &event);
+
+        match emitted.as_slice() {
+            [] => None,
+            [CollectorEvent::HealthReport(report)] => {
+                Some((report.alerts.len(), report.successes.len()))
+            }
+            other => panic!(
+                "expected at most one health report, got {} events",
+                other.len()
+            ),
+        }
+    }
+
+    #[test]
+    fn stale_assertions_are_ignored() {
+        value_scenarios!(
+            run = emitted_counts;
+            "an assertion older than the limit is ignored" {
+                TimedLogCase {
+                    body: STALE_ASSERTION,
+                    severity: LogSeverity::Warn,
+                    time: EventTime::HoursAgo(8 * 24),
+                } => None,
+            }
+
+            "a recent assertion raises the alert" {
+                TimedLogCase {
+                    body: STALE_ASSERTION,
+                    severity: LogSeverity::Warn,
+                    time: EventTime::HoursAgo(1),
+                } => Some((1, 0)),
+            }
+
+            "an assertion without a timestamp is treated as current" {
+                TimedLogCase {
+                    body: STALE_ASSERTION,
+                    severity: LogSeverity::Warn,
+                    time: EventTime::Missing,
+                } => Some((1, 0)),
+            }
+
+            "an assertion with an unparseable timestamp is treated as current" {
+                TimedLogCase {
+                    body: STALE_ASSERTION,
+                    severity: LogSeverity::Warn,
+                    time: EventTime::Unparseable,
+                } => Some((1, 0)),
+            }
+
+            "a future-dated assertion is treated as current" {
+                TimedLogCase {
+                    body: STALE_ASSERTION,
+                    severity: LogSeverity::Warn,
+                    time: EventTime::HoursAhead(1),
+                } => Some((1, 0)),
+            }
+
+            "a clear event applies at any age" {
+                TimedLogCase {
+                    body: "Physical Chassis Intrusion cleared",
+                    severity: LogSeverity::Warn,
+                    time: EventTime::HoursAgo(8 * 24),
+                } => Some((0, 1)),
             }
         );
     }

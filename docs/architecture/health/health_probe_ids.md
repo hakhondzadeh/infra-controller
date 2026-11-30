@@ -151,6 +151,13 @@ Indicates that a BMC event reports an asserted intrusion sensor. The target is
 the host BMC. The alert prevents allocations until a matching normal or cleared
 event removes it.
 
+NICo does not raise this alert for an assertion whose timestamp is more than seven
+days before the time it is processed. The timestamp is the Redfish
+`EventTimestamp`, or `Created` when the entry has no `EventTimestamp`. An
+assertion with a missing or unparseable timestamp, or a timestamp in the future,
+raises the alert. A normal, cleared, deasserted, or reset event is applied at any
+age. The rule does not remove an alert that NICo has already stored.
+
 ## Leak detection health probe identifiers
 
 ### `BmcLeakDetection`
